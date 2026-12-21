@@ -1,6 +1,8 @@
 # RK3506 应用程序 Makefile
 
-CROSS_COMPILE ?= arm-linux-gnueabihf-
+SDK_ROOT      ?= /home/wang/sdk/rk3506_linux6.1_sdk_v1.2.0_evb
+TOOLCHAIN     ?= $(SDK_ROOT)/buildroot/output/rockchip_hd_rk3506g_evb_nand/host
+CROSS_COMPILE ?= $(TOOLCHAIN)/bin/arm-buildroot-linux-gnueabihf-
 CC            := $(CROSS_COMPILE)gcc
 TARGET        := dems
 BUILD_DIR     := build
@@ -10,8 +12,10 @@ INC_DIR       := include
 SRCS := $(wildcard $(SRC_DIR)/*.c)
 OBJS := $(patsubst $(SRC_DIR)/%.c,$(BUILD_DIR)/%.o,$(SRCS))
 
-CPPFLAGS += -I$(INC_DIR)
-CFLAGS   ?= -Wall -Wextra -O2
+CPPFLAGS += -I$(INC_DIR) \
+            -D_LARGEFILE_SOURCE -D_LARGEFILE64_SOURCE \
+            -D_FILE_OFFSET_BITS=64 -D_TIME_BITS=64
+CFLAGS   ?= -Wall -Wextra -O2 -D_FORTIFY_SOURCE=1
 LDFLAGS  ?=
 
 all: $(BUILD_DIR)/$(TARGET)
