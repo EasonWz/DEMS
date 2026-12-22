@@ -21,7 +21,7 @@
 
 /* Private includes ----------------------------------------------------------*/
 /* USER CODE BEGIN Includes */
-
+#include "ring_buffer.h"
 /* USER CODE END Includes */
 
 /* Private typedef -----------------------------------------------------------*/
@@ -31,7 +31,10 @@
 
 /* Private define ------------------------------------------------------------*/
 /* USER CODE BEGIN PD */
-
+/* 串口接收环形缓冲区容量（字节） */
+#define UART_RX_RING_SIZE    256U
+/* 单字节发送超时（毫秒） */
+#define UART_TX_TIMEOUT_MS   100U
 /* USER CODE END PD */
 
 /* Private macro -------------------------------------------------------------*/
@@ -43,7 +46,13 @@
 UART_HandleTypeDef huart1;
 
 /* USER CODE BEGIN PV */
-
+/* 环形缓冲区及其存储区（应用层私有） */
+static uint8_t uart_rx_storage[UART_RX_RING_SIZE];
+static ring_buffer_t uart_rx_rb;
+/* HAL_UART_Receive_IT 单字节接收暂存 */
+static uint8_t uart_rx_byte;
+/* 缓冲区溢出（写入被拒绝）次数，中断中累加 */
+volatile uint32_t uart_rx_overflow_count = 0U;
 /* USER CODE END PV */
 
 /* Private function prototypes -----------------------------------------------*/
@@ -51,12 +60,39 @@ void SystemClock_Config(void);
 static void MX_GPIO_Init(void);
 static void MX_USART1_UART_Init(void);
 /* USER CODE BEGIN PFP */
-
+static uint32_t uart_echo_enter_critical(void);
+static void uart_echo_exit_critical(uint32_t primask);
+static void uart_echo_start_rx(void);
 /* USER CODE END PFP */
 
 /* Private user code ---------------------------------------------------------*/
 /* USER CODE BEGIN 0 */
+/**
+  * @brief  进入临界区（保存并恢复 PRIMASK，支持嵌套）
+  * @retval 进入前的中断屏蔽状态
+  */
+static uint32_t uart_echo_enter_critical(void)
+{
+  uint32_t primask = __get_PRIMASK();
+  __disable_irq();
+  return primask;
+}
 
+/**
+  * @brief  退出临界区，恢复进入前的中断屏蔽状态
+  */
+static void uart_echo_exit_critical(uint32_t primask)
+{
+  __set_PRIMASK(primask);
+}
+
+/**
+  * @brief  启动一次 USART1 单字节中断接收
+  */
+static void uart_echo_start_rx(void)
+{
+  (void)HAL_UART_Receive_IT(&huart1, &uart_rx_byte, 1U);
+}
 /* USER CODE END 0 */
 
 /**
@@ -90,7 +126,14 @@ int main(void)
   MX_GPIO_Init();
   MX_USART1_UART_Init();
   /* USER CODE BEGIN 2 */
+  /* 初始化串口接收环形缓冲区 */
+  if (rb_init(&uart_rx_rb, uart_rx_storage, sizeof(uart_rx_storage)) != RB_OK)
+  {
+    Error_Handler();
+  }
 
+  /* 启动第一次中断接收，后续由接收完成回调重新启动 */
+  uart_echo_start_rx();
   /* USER CODE END 2 */
 
   /* Infinite loop */
@@ -100,6 +143,20 @@ int main(void)
     /* USER CODE END WHILE */
 
     /* USER CODE BEGIN 3 */
+    uint8_t data;
+    uint32_t primask;
+    int ret;
+
+    /* 临界区内访问与中断共享的环形缓冲区 */
+    primask = uart_echo_enter_critical();
+    ret = rb_pop(&uart_rx_rb, &data);
+    uart_echo_exit_critical(primask);
+
+    if (ret == RB_OK)
+    {
+      /* 发送放在临界区之外，不在中断上下文中阻塞发送 */
+      (void)HAL_UART_Transmit(&huart1, &data, 1U, UART_TX_TIMEOUT_MS);
+    }
   }
   /* USER CODE END 3 */
 }
@@ -196,7 +253,41 @@ static void MX_GPIO_Init(void)
 }
 
 /* USER CODE BEGIN 4 */
+/**
+  * @brief  串口接收完成回调（中断上下文）
+  * @note   仅做入队与重新启动接收；禁止阻塞发送、printf 和协议解析。
+  *         主循环访问环形缓冲区时已关中断，因此此处无需再加临界区。
+  */
+void HAL_UART_RxCpltCallback(UART_HandleTypeDef *huart)
+{
+  if (huart->Instance == USART1)
+  {
+    if (rb_push(&uart_rx_rb, uart_rx_byte) != RB_OK)
+    {
+      /* 缓冲区已满：丢弃新字节、保留已有数据，并累计溢出次数 */
+      uart_rx_overflow_count++;
+    }
 
+    /* 重新启动下一次单字节中断接收 */
+    uart_echo_start_rx();
+  }
+}
+
+/**
+  * @brief  串口错误回调（中断上下文）
+  * @note   溢出(ORE)等阻塞类错误会中止接收，需重新启动以保证系统恢复；
+  *         非阻塞类错误接收仍在继续，此时不重复启动。
+  */
+void HAL_UART_ErrorCallback(UART_HandleTypeDef *huart)
+{
+  if (huart->Instance == USART1)
+  {
+    if (huart->RxState == HAL_UART_STATE_READY)
+    {
+      uart_echo_start_rx();
+    }
+  }
+}
 /* USER CODE END 4 */
 
 /**
