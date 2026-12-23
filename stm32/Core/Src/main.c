@@ -22,6 +22,7 @@
 /* Private includes ----------------------------------------------------------*/
 /* USER CODE BEGIN Includes */
 #include "ring_buffer.h"
+#include "protocol.h"
 /* USER CODE END Includes */
 
 /* Private typedef -----------------------------------------------------------*/
@@ -33,8 +34,10 @@
 /* USER CODE BEGIN PD */
 /* 串口接收环形缓冲区容量（字节） */
 #define UART_RX_RING_SIZE    256U
-/* 单字节发送超时（毫秒） */
+/* 单帧发送超时（毫秒） */
 #define UART_TX_TIMEOUT_MS   100U
+/* PONG 应答帧长度: "PONG\n" */
+#define PONG_MSG_LEN         5U
 /* USER CODE END PD */
 
 /* Private macro -------------------------------------------------------------*/
@@ -53,6 +56,16 @@ static ring_buffer_t uart_rx_rb;
 static uint8_t uart_rx_byte;
 /* 缓冲区溢出（写入被拒绝）次数，中断中累加 */
 volatile uint32_t uart_rx_overflow_count = 0U;
+
+/* 协议解析器实例 */
+static protocol_parser_t proto_parser;
+/* PONG 应答帧: "PONG\n"（不含结尾 '\0'） */
+static const uint8_t pong_reply[PONG_MSG_LEN] = {'P', 'O', 'N', 'G', '\n'};
+
+/* 通信统计变量（便于调试观察） */
+volatile uint32_t ping_count = 0U;        /* 收到的合法 PING 数 */
+volatile uint32_t pong_tx_count = 0U;     /* 成功发送的 PONG 数 */
+volatile uint32_t invalid_msg_count = 0U; /* 非法消息数 */
 /* USER CODE END PV */
 
 /* Private function prototypes -----------------------------------------------*/
@@ -134,6 +147,9 @@ int main(void)
 
   /* 启动第一次中断接收，后续由接收完成回调重新启动 */
   uart_echo_start_rx();
+
+  /* 初始化协议解析器 */
+  protocol_init(&proto_parser);
   /* USER CODE END 2 */
 
   /* Infinite loop */
@@ -146,6 +162,7 @@ int main(void)
     uint8_t data;
     uint32_t primask;
     int ret;
+    proto_msg_t msg;
 
     /* 临界区内访问与中断共享的环形缓冲区 */
     primask = uart_echo_enter_critical();
@@ -154,8 +171,32 @@ int main(void)
 
     if (ret == RB_OK)
     {
-      /* 发送放在临界区之外，不在中断上下文中阻塞发送 */
-      (void)HAL_UART_Transmit(&huart1, &data, 1U, UART_TX_TIMEOUT_MS);
+      /* 协议层只负责识别消息，业务处理在本层决定 */
+      msg = protocol_parse_byte(&proto_parser, data);
+
+      switch (msg)
+      {
+        case PROTO_MSG_PING:
+          ping_count++;
+          /* 回复 PONG\n（在主循环中发送，不在中断中阻塞发送） */
+          if (HAL_UART_Transmit(&huart1, pong_reply, PONG_MSG_LEN,
+                                UART_TX_TIMEOUT_MS) == HAL_OK)
+          {
+            pong_tx_count++;
+          }
+          break;
+
+        case PROTO_MSG_PONG:
+          break;
+
+        case PROTO_MSG_INVALID:
+          invalid_msg_count++;
+          break;
+
+        case PROTO_MSG_NONE:
+        default:
+          break;
+      }
     }
   }
   /* USER CODE END 3 */
