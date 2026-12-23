@@ -66,3 +66,10 @@ make            # 默认使用 arm-linux-gnueabihf- 交叉编译器，可通过 
 ## 当前版本与开发进度
 
 当前实现RK3506 Linux 主控板 与STM32F103业务板子的通信。详见docs\requirements.md
+
+
+gcc -std=c11 -Wall -Wextra -O2 \
+    -Icommon \
+    common/frame.c \
+    tests/frame_encode_test.c \
+    -o frame_test

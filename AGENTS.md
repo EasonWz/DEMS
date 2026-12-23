@@ -1,101 +1,64 @@
+# 开发任务
+1. 工程结构
+保留原有 V0.1 的文本协议模块，新建二进制协议模块。
+common/
+├── ring_buffer.c
+├── ring_buffer.h
+├── protocol.c        # 原有文本协议
+├── protocol.h
+├── frame.c           # 新增
+└── frame.h           # 新增
 
+tests/
+├── uart_test.c
+└── frame_encode_test.c
+2. 接口定义
+本次你需要实现两个函数。
+uint16_t crc16_ccitt(const uint8_t *data,
+                     size_t len);
+int frame_encode(uint8_t type,
+                 uint16_t seq,
+                 const uint8_t *payload,
+                 size_t len,
+                 uint8_t *out,
+                 size_t cap);
+参数说明：
+参数	含义
+type	消息类型
+seq	消息序列号
+payload	有效载荷指针
+len	有效载荷长度
+out	编码后的输出缓冲区
+cap	输出缓冲区容量
+返回值	成功返回完整帧长度，失败返回负数
+开发约束
+- 不使用动态内存。
+- 不依赖 Linux 或 STM32 平台接口。
+- 支持零长度载荷，此时允许 payload == NULL。
+- 支持最大 256 字节载荷。
+- 支持任意二进制数据。
+- 输出缓冲区容量不足时返回错误。
+- 参数检查失败时不得修改输出缓冲区。
+- CRC 覆盖 VER 到 PAYLOAD 的全部字节，不包含 SOF 和 CRC 本身。
 
-# Linux 主控程序开发
-这次我们要把前面开发的模块真正组合起来。
-                     Linux main()
-                          │
-              ┌───────────┴───────────┐
-              │                       │
-           uart.c                 protocol.c
-              │                       │
-         字节收发                  消息解析
-              │                       │
-              └───────────┬───────────┘
-                          │
-                     STM32 业务板
-1. 工程要求
-修改以下文件：
-linux/
-├── src/
-│   ├── main.c           ← 修改
-│   └── uart.c
-├── include/
-│   └── uart.h
-└── Makefile             ← 引入 common/protocol.c
-直接复用你已经写好的 common/protocol.c，无需在 Linux 端重新实现协议解析器。
-2. 功能要求
-功能	要求
-通信串口	/dev/ttyS1
-波特率	115200
-发送周期	1000ms
-响应超时	100ms
-发送内容	PING\n
-期望应答	PONG\n
-超时重传	暂不支持
-通信异常	继续下一周期
-程序退出	Ctrl+C 正常释放资源
-3. 增加通信性能统计
-建议定义一个统计结构体：
-typedef struct {
-    uint32_t tx_count;
-    uint32_t rx_count;
-    uint32_t timeout_count;
-    uint32_t invalid_count;
+# 协议帧格式设计
+本项目暂定以下协议格式。
+                         DEMS Protocol
+┌────────┬────────┬────────┬────────┬────────┬──────────┬────────┐
+│  SOF   │  VER   │  TYPE  │  SEQ   │  LEN   │ PAYLOAD  │ CRC16  │
+├────────┼────────┼────────┼────────┼────────┼──────────┼────────┤
+│   2B   │   1B   │   1B   │   2B   │   2B   │ 0~256B   │   2B   │
+└────────┴────────┴────────┴────────┴────────┴──────────┴────────┘
+         │                                              │
+         └──────────── CRC 校验覆盖范围 ─────────────────┘
+字段	偏移量	长度	含义	本项目约定
+SOF	0	2B	帧起始标志	0xA55A
+VER	2	1B	协议版本	0x01
+TYPE	3	1B	消息类型	见下表
+SEQ	4	2B	消息序列号	0～65535
+LEN	6	2B	有效载荷长度	0～256
+PAYLOAD	8	可变	业务数据	任意二进制数据
+CRC16	8 + LEN	2B	数据校验	CRC-16/CCITT-FALSE
+最短帧长度为 10 字节，最长帧长度为 266 字节。
 
-    uint64_t rtt_min_us;
-    uint64_t rtt_max_us;
-    uint64_t rtt_total_us;
-} comm_stats_t;
-这里引入一个通信领域常用的概念——RTT（Round Trip Time，往返时延）。
-RK3506                              STM32
-
- t1 ─────────── PING ──────────────►
-     │
-     │                            处理
-     │
- t2 ◄────────── PONG ───────────────
-
- RTT = t2 - t1
-建议使用 clock_gettime(CLOCK_MONOTONIC, ...) 测量。
-4. 预期运行效果
-========================================
-       DEMS Device Manager v0.1
-========================================
-[INFO] UART: /dev/ttyS1
-[INFO] Baudrate: 115200
-[INFO] Communication started
-
-[0001] TX PING | RX PONG | RTT 1.25 ms
-[0002] TX PING | RX PONG | RTT 1.18 ms
-[0003] TX PING | RX PONG | RTT 1.32 ms
-[0004] TX PING | TIMEOUT
-[0005] TX PING | RX PONG | RTT 1.21 ms
-按下 Ctrl+C 后：
-========== Communication Statistics ==========
-TX packets        : 100
-RX packets        : 99
-Timeout           : 1
-Invalid           : 0
-Success rate      : 99.00%
-
-Min RTT           : 1.02 ms
-Max RTT           : 2.36 ms
-Average RTT       : 1.25 ms
-==============================================
-以上数值只是预期显示示例，最终以实际测量结果为准。
-
-
-
-
-# 验收标准
-
-| 测试项 | 预期结果 |
-|---|---|
-| 连续通信1000次 | 稳定运行，记录成功率 |
-| 通信过程中断开串口信号线 | 正确报告超时 |
-| 恢复串口连接 | 自动恢复通信 |
-| STM32 中途复位 | 自动恢复通信 |
-| STM32 未启动 | Linux 程序保持运行 |
-| 收到非法消息 | 正确统计 |
-| Ctrl+C 退出 | 打印统计信息并释放资源 |
-| 发送周期 | 正常负载下保持 1000ms ±20ms |
+所有多字节字段统一使用大端字节序（Big Endian）。
