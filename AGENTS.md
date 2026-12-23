@@ -1,128 +1,101 @@
-# 功能需求
-实现
-PC                         STM32
- │                           │
- │────── PING\n ────────────>│
- │                           │
- │<───── PONG\n ─────────────│
- │                           │
 
-# 调整后的架构：
-UART 中断
-    ↓
-Ring Buffer
-    ↓
-主循环
-    ↓
-协议解析模块（Protocol）
-    ↓
-消息类型识别
-    ↓
-业务处理模块（Application）
-    ↓
-UART 发送
-目前的 UART 中断和环形缓冲区基本不需要修改。
 
-# 模块设计
-
-在 common/ 中新增协议解析模块，让后续 Linux 和 STM32 可以共用。
-common/
-├── ring_buffer.c
-├── ring_buffer.h
-├── protocol.c          ← 新增
-└── protocol.h          ← 新增
-1. 消息类型定义
-typedef enum {
-    PROTO_MSG_NONE = 0,
-    PROTO_MSG_PING,
-    PROTO_MSG_PONG,
-    PROTO_MSG_INVALID
-} proto_msg_t;
-2. 协议解析器
+# Linux 主控程序开发
+这次我们要把前面开发的模块真正组合起来。
+                     Linux main()
+                          │
+              ┌───────────┴───────────┐
+              │                       │
+           uart.c                 protocol.c
+              │                       │
+         字节收发                  消息解析
+              │                       │
+              └───────────┬───────────┘
+                          │
+                     STM32 业务板
+1. 工程要求
+修改以下文件：
+linux/
+├── src/
+│   ├── main.c           ← 修改
+│   └── uart.c
+├── include/
+│   └── uart.h
+└── Makefile             ← 引入 common/protocol.c
+直接复用你已经写好的 common/protocol.c，无需在 Linux 端重新实现协议解析器。
+2. 功能要求
+功能	要求
+通信串口	/dev/ttyS1
+波特率	115200
+发送周期	1000ms
+响应超时	100ms
+发送内容	PING\n
+期望应答	PONG\n
+超时重传	暂不支持
+通信异常	继续下一周期
+程序退出	Ctrl+C 正常释放资源
+3. 增加通信性能统计
+建议定义一个统计结构体：
 typedef struct {
-    /* 自行设计 */
-} protocol_parser_t;
-3. 对外接口
-void protocol_init(protocol_parser_t *parser);
+    uint32_t tx_count;
+    uint32_t rx_count;
+    uint32_t timeout_count;
+    uint32_t invalid_count;
 
-proto_msg_t protocol_parse_byte(protocol_parser_t *parser,
-                                uint8_t byte);
+    uint64_t rtt_min_us;
+    uint64_t rtt_max_us;
+    uint64_t rtt_total_us;
+} comm_stats_t;
+这里引入一个通信领域常用的概念——RTT（Round Trip Time，往返时延）。
+RK3506                              STM32
 
-void protocol_reset(protocol_parser_t *parser);
-注意，这次我要求你采用逐字节解析的方式。
+ t1 ─────────── PING ──────────────►
+     │
+     │                            处理
+     │
+ t2 ◄────────── PONG ───────────────
 
-例如：
-输入字节	函数返回值
-P	PROTO_MSG_NONE
-I	PROTO_MSG_NONE
-N	PROTO_MSG_NONE
-G	PROTO_MSG_NONE
-\n	PROTO_MSG_PING
+ RTT = t2 - t1
+建议使用 clock_gettime(CLOCK_MONOTONIC, ...) 测量。
+4. 预期运行效果
+========================================
+       DEMS Device Manager v0.1
+========================================
+[INFO] UART: /dev/ttyS1
+[INFO] Baudrate: 115200
+[INFO] Communication started
 
+[0001] TX PING | RX PONG | RTT 1.25 ms
+[0002] TX PING | RX PONG | RTT 1.18 ms
+[0003] TX PING | RX PONG | RTT 1.32 ms
+[0004] TX PING | TIMEOUT
+[0005] TX PING | RX PONG | RTT 1.21 ms
+按下 Ctrl+C 后：
+========== Communication Statistics ==========
+TX packets        : 100
+RX packets        : 99
+Timeout           : 1
+Invalid           : 0
+Success rate      : 99.00%
 
-这样设计后，协议模块完全不需要知道数据来自 UART、TCP，还是一个普通的内存数组。
-# 引入有限状态机
-有限状态机
-                IDLE
-                  │
-                 'P'
-                  ↓
-               WAIT_I_O
-              /        \
-            'I'        'O'
-             ↓          ↓
-          WAIT_N      WAIT_N
-             │          │
-            'N'        'N'
-             ↓          ↓
-          WAIT_G      WAIT_G
-             │          │
-            'G'        'G'
-             ↓          ↓
-          WAIT_LF     WAIT_LF
-             │          │
-            '\n'       '\n'
-             ↓          ↓
-           PING        PONG
-还需要自行补充非法输入后的状态转移，保证非法消息剩余部分不会被误识别为合法消息。
-
-
-# 主循环中的使用方式
-最终我希望你在主循环中能够这样使用协议模块：
-if (ret == RB_OK)
-{
-    proto_msg_t msg = protocol_parse_byte(&parser, data);
-
-    switch (msg)
-    {
-        case PROTO_MSG_PING:
-            // 回复 PONG\n
-            break;
-
-        case PROTO_MSG_PONG:
-            break;
-
-        case PROTO_MSG_INVALID:
-            // 非法消息计数
-            break;
-
-        case PROTO_MSG_NONE:
-        default:
-            break;
-    }
-}
-这里有一个重要的设计原则。
-
-协议模块负责识别消息，业务模块负责决定收到消息后做什么。
-
-因此，protocol.c 中不应该出现：
-HAL_UART_Transmit()
-HAL_UART_Receive_IT()
-printf()
-也不应该包含 STM32 相关的头文件。
+Min RTT           : 1.02 ms
+Max RTT           : 2.36 ms
+Average RTT       : 1.25 ms
+==============================================
+以上数值只是预期显示示例，最终以实际测量结果为准。
 
 
-建议额外维护三个统计变量，方便调试。
-uint32_t ping_count;
-uint32_t pong_tx_count;
-uint32_t invalid_msg_count;
+
+
+# 验收标准
+
+| 测试项 | 预期结果 |
+|---|---|
+| 连续通信1000次 | 稳定运行，记录成功率 |
+| 通信过程中断开串口信号线 | 正确报告超时 |
+| 恢复串口连接 | 自动恢复通信 |
+| STM32 中途复位 | 自动恢复通信 |
+| STM32 未启动 | Linux 程序保持运行 |
+| 收到非法消息 | 正确统计 |
+| Ctrl+C 退出 | 打印统计信息并释放资源 |
+| 发送周期 | 正常负载下保持 1000ms ±20ms |

@@ -8,11 +8,13 @@ TARGET        := dems
 BUILD_DIR     := build
 SRC_DIR       := src
 INC_DIR       := include
+COMMON_DIR    := ../common
 
 SRCS := $(wildcard $(SRC_DIR)/*.c)
-OBJS := $(patsubst $(SRC_DIR)/%.c,$(BUILD_DIR)/%.o,$(SRCS))
+OBJS := $(patsubst $(SRC_DIR)/%.c,$(BUILD_DIR)/%.o,$(SRCS)) \
+        $(BUILD_DIR)/protocol.o
 
-CPPFLAGS += -I$(INC_DIR) \
+CPPFLAGS += -I$(INC_DIR) -I$(COMMON_DIR) \
             -D_LARGEFILE_SOURCE -D_LARGEFILE64_SOURCE \
             -D_FILE_OFFSET_BITS=64 -D_TIME_BITS=64
 CFLAGS   ?= -Wall -Wextra -O2 -D_FORTIFY_SOURCE=1
@@ -25,6 +27,10 @@ $(BUILD_DIR)/$(TARGET): $(OBJS)
 	$(CC) $(LDFLAGS) -o $@ $^
 
 $(BUILD_DIR)/%.o: $(SRC_DIR)/%.c
+	@mkdir -p $(@D)
+	$(CC) $(CPPFLAGS) $(CFLAGS) -c -o $@ $<
+
+$(BUILD_DIR)/protocol.o: $(COMMON_DIR)/protocol.c
 	@mkdir -p $(@D)
 	$(CC) $(CPPFLAGS) $(CFLAGS) -c -o $@ $<
 
