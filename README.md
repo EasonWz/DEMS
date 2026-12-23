@@ -71,5 +71,6 @@ make            # 默认使用 arm-linux-gnueabihf- 交叉编译器，可通过 
 gcc -std=c11 -Wall -Wextra -O2 \
     -Icommon \
     common/frame.c \
-    tests/frame_encode_test.c \
-    -o frame_test
+    common/frame_decoder.c \
+    tests/frame_decode_test.c \
+    -o decode_test
