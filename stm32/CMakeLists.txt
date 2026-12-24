@@ -47,6 +47,9 @@ target_sources(${CMAKE_PROJECT_NAME} PRIVATE
     # Add user sources here
     ${CMAKE_CURRENT_SOURCE_DIR}/../common/ring_buffer.c
     ${CMAKE_CURRENT_SOURCE_DIR}/../common/protocol.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/../common/frame.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/../common/frame_decoder.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/../common/request_handler.c
 )
 
 # Add include paths

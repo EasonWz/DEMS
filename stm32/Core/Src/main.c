@@ -22,7 +22,9 @@
 /* Private includes ----------------------------------------------------------*/
 /* USER CODE BEGIN Includes */
 #include "ring_buffer.h"
-#include "protocol.h"
+#include "frame.h"
+#include "frame_decoder.h"
+#include "request_handler.h"
 /* USER CODE END Includes */
 
 /* Private typedef -----------------------------------------------------------*/
@@ -36,8 +38,23 @@
 #define UART_RX_RING_SIZE    256U
 /* 单帧发送超时（毫秒） */
 #define UART_TX_TIMEOUT_MS   100U
-/* PONG 应答帧长度: "PONG\n" */
-#define PONG_MSG_LEN         5U
+
+/*
+ * 故障注入测试开关（用于 Task 07 硬件验收，正常使用时全部保持 0）。
+ * 也可通过编译选项 -D 覆盖，例如 -DSTM32_TEST_DROP_RESPONSES=1U。
+ */
+/* 丢弃前 N 次 PONG 响应（不下发到串口） */
+#ifndef STM32_TEST_DROP_RESPONSES
+#define STM32_TEST_DROP_RESPONSES      0U
+#endif
+/* 前 N 次 PONG 响应用错误 SEQ（原 SEQ + 1）发送 */
+#ifndef STM32_TEST_BAD_SEQ_RESPONSES
+#define STM32_TEST_BAD_SEQ_RESPONSES   0U
+#endif
+/* 前 N 次 PONG 响应破坏 CRC 后发送 */
+#ifndef STM32_TEST_BAD_CRC_RESPONSES
+#define STM32_TEST_BAD_CRC_RESPONSES   0U
+#endif
 /* USER CODE END PD */
 
 /* Private macro -------------------------------------------------------------*/
@@ -57,15 +74,24 @@ static uint8_t uart_rx_byte;
 /* 缓冲区溢出（写入被拒绝）次数，中断中累加 */
 volatile uint32_t uart_rx_overflow_count = 0U;
 
-/* 协议解析器实例 */
-static protocol_parser_t proto_parser;
-/* PONG 应答帧: "PONG\n"（不含结尾 '\0'） */
-static const uint8_t pong_reply[PONG_MSG_LEN] = {'P', 'O', 'N', 'G', '\n'};
+/* 二进制协议帧解码器与接收端请求处理/去重实例 */
+static frame_decoder_t frame_dec;
+static request_handler_t req_handler;
+static frame_t rx_frame;
+static frame_t tx_resp_frame;
+static uint8_t tx_frame_buf[FRAME_MAX_SIZE];
 
 /* 通信统计变量（便于调试观察） */
-volatile uint32_t ping_count = 0U;        /* 收到的合法 PING 数 */
-volatile uint32_t pong_tx_count = 0U;     /* 成功发送的 PONG 数 */
-volatile uint32_t invalid_msg_count = 0U; /* 非法消息数 */
+volatile uint32_t ping_request_count = 0U;   /* 收到的合法 PING 请求数（含重复） */
+volatile uint32_t pong_tx_count = 0U;        /* 成功发送的 PONG 响应数 */
+volatile uint32_t ping_business_count = 0U;  /* 业务实际执行次数（去重后） */
+volatile uint32_t crc_error_count = 0U;      /* CRC 错误帧数 */
+volatile uint32_t invalid_frame_count = 0U;  /* 其他非法帧数 */
+
+/* 故障注入计数器（测试开关剩余次数） */
+static uint32_t fault_drop_remaining = STM32_TEST_DROP_RESPONSES;
+static uint32_t fault_bad_seq_remaining = STM32_TEST_BAD_SEQ_RESPONSES;
+static uint32_t fault_bad_crc_remaining = STM32_TEST_BAD_CRC_RESPONSES;
 /* USER CODE END PV */
 
 /* Private function prototypes -----------------------------------------------*/
@@ -105,6 +131,53 @@ static void uart_echo_exit_critical(uint32_t primask)
 static void uart_echo_start_rx(void)
 {
   (void)HAL_UART_Receive_IT(&huart1, &uart_rx_byte, 1U);
+}
+
+/**
+  * @brief  编码并发送 PONG 响应（主循环上下文，阻塞发送允许）
+  * @note   故障注入开关在此处生效：错误 SEQ / 坏 CRC / 丢弃响应。
+  */
+static void stm32_send_response(const frame_t *resp)
+{
+  uint8_t type = resp->type;
+  uint16_t seq = resp->seq;
+  uint16_t len = resp->len;
+  const uint8_t *payload = (len > 0U) ? resp->payload : NULL;
+  int n;
+
+  if (fault_bad_seq_remaining > 0U)
+  {
+    /* 注入错误 SEQ：Linux 端应忽略该响应并等待/重传 */
+    seq = (uint16_t)(seq + 1U);
+    fault_bad_seq_remaining--;
+  }
+
+  n = frame_encode(type, seq, payload, len, tx_frame_buf, sizeof(tx_frame_buf));
+  if (n < 0)
+  {
+    invalid_frame_count++;
+    return;
+  }
+
+  if (fault_bad_crc_remaining > 0U)
+  {
+    /* 破坏帧尾 CRC 低字节：Linux 端应检测到 CRC 错误并重传 */
+    tx_frame_buf[n - 1] ^= 0xFFU;
+    fault_bad_crc_remaining--;
+  }
+
+  if (fault_drop_remaining > 0U)
+  {
+    /* 模拟响应丢失：不写入串口 */
+    fault_drop_remaining--;
+    return;
+  }
+
+  if (HAL_UART_Transmit(&huart1, tx_frame_buf, (uint16_t)n,
+                        UART_TX_TIMEOUT_MS) == HAL_OK)
+  {
+    pong_tx_count++;
+  }
 }
 /* USER CODE END 0 */
 
@@ -148,8 +221,9 @@ int main(void)
   /* 启动第一次中断接收，后续由接收完成回调重新启动 */
   uart_echo_start_rx();
 
-  /* 初始化协议解析器 */
-  protocol_init(&proto_parser);
+  /* 初始化二进制帧解码器与接收端请求处理器 */
+  frame_decoder_init(&frame_dec);
+  request_handler_init(&req_handler);
   /* USER CODE END 2 */
 
   /* Infinite loop */
@@ -162,7 +236,7 @@ int main(void)
     uint8_t data;
     uint32_t primask;
     int ret;
-    proto_msg_t msg;
+    int rc;
 
     /* 临界区内访问与中断共享的环形缓冲区 */
     primask = uart_echo_enter_critical();
@@ -171,31 +245,33 @@ int main(void)
 
     if (ret == RB_OK)
     {
-      /* 协议层只负责识别消息，业务处理在本层决定 */
-      msg = protocol_parse_byte(&proto_parser, data);
+      /* 逐字节送入二进制帧解码器（含 CRC 校验与错误重同步） */
+      rc = frame_decode_byte(&frame_dec, data, &rx_frame);
 
-      switch (msg)
+      if (rc == FRAME_DECODER_FRAME_READY)
       {
-        case PROTO_MSG_PING:
-          ping_count++;
-          /* 回复 PONG\n（在主循环中发送，不在中断中阻塞发送） */
-          if (HAL_UART_Transmit(&huart1, pong_reply, PONG_MSG_LEN,
-                                UART_TX_TIMEOUT_MS) == HAL_OK)
-          {
-            pong_tx_count++;
-          }
-          break;
+        /* 业务处理：PING 请求回复同 SEQ 的 PONG；重复请求只回复不重复执行 */
+        int hrc = request_handler_handle(&req_handler, &rx_frame, &tx_resp_frame);
 
-        case PROTO_MSG_PONG:
-          break;
-
-        case PROTO_MSG_INVALID:
-          invalid_msg_count++;
-          break;
-
-        case PROTO_MSG_NONE:
-        default:
-          break;
+        if (hrc >= 0)
+        {
+          ping_request_count++;
+          ping_business_count = req_handler.business_count;
+          stm32_send_response(&tx_resp_frame);
+        }
+        /* 非 PING 报文（hrc < 0）忽略且不回复 */
+      }
+      else if (rc < 0)
+      {
+        /* 错误帧不回复，解码器已自动重同步 */
+        if (rc == FRAME_DECODER_ERR_CRC)
+        {
+          crc_error_count++;
+        }
+        else
+        {
+          invalid_frame_count++;
+        }
       }
     }
   }
