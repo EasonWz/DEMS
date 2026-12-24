@@ -26,32 +26,18 @@ typedef struct {
 #define FRAME_DECODER_ERR_CRC      (-4) /* CRC16 校验失败 */
 #define FRAME_DECODER_ERR_STATE    (-5) /* 内部状态异常 */
 
-/* 解码器有限状态机状态 */
-typedef enum {
-    FRAME_DECODER_STATE_WAIT_SOF1 = 0, /* 等待 0xA5 */
-    FRAME_DECODER_STATE_WAIT_SOF2,     /* 等待 0x5A */
-    FRAME_DECODER_STATE_READ_HEADER,   /* 接收 VER/TYPE/SEQ/LEN */
-    FRAME_DECODER_STATE_READ_PAYLOAD,  /* 接收 PAYLOAD */
-    FRAME_DECODER_STATE_READ_CRC       /* 接收 CRC16 */
-} frame_decoder_state_t;
-
 /*
- * 解码器实例：所有状态保存在实例内，不依赖全局变量，
- * 可同时创建多个实例，不使用动态内存。
+ * 解码器实例：所有状态保存在实例内，不依赖全局变量与动态内存，
+ * 可同时创建多个实例。
+ *
+ * 实现上使用一个容量为 FRAME_MAX_SIZE 的重同步缓冲区，保存从候选帧
+ * SOF 开始的已接收字节。发生版本、长度或 CRC 错误后，会在已接收字节
+ * 中寻找下一个仍可能构成合法帧的 0xA5 起点并保留其后的全部字节，
+ * 因此已经收到的下一帧数据不会被丢弃。
  */
 typedef struct {
-    frame_decoder_state_t state;       /* 当前状态 */
-    uint8_t  header_pos;               /* 已接收的帧头字节数（0~6） */
-    uint16_t payload_len;              /* 帧头解析出的载荷长度 */
-    uint16_t payload_pos;              /* 已接收的载荷字节数 */
-    uint8_t  crc_pos;                  /* 已接收的 CRC 字节数（0~2） */
-    uint8_t  crc_received[2];          /* 接收到的 CRC16（大端） */
-    /*
-     * 帧内容缓存，连续存放以便一次性计算 CRC:
-     *   raw[0..5]  = VER, TYPE, SEQ(2B), LEN(2B)
-     *   raw[6..]   = PAYLOAD
-     */
-    uint8_t  raw[FRAME_HEADER_SIZE - 2U + FRAME_MAX_PAYLOAD];
+    uint8_t  buf[FRAME_MAX_SIZE]; /* 重同步缓冲区（buf[0] 为候选帧 SOF 首字节） */
+    uint16_t len;                 /* buf 中有效字节数（0 ~ FRAME_MAX_SIZE） */
 } frame_decoder_t;
 
 /**
@@ -65,18 +51,19 @@ void frame_decoder_init(frame_decoder_t *decoder);
  * @param  decoder 解码器实例
  * @param  byte    输入字节
  * @param  out     解析结果输出（仅在返回 1 时写入）
- * @retval 0       当前帧尚未接收完成（或正在同步帧头，字节被忽略）
+ * @retval 0       当前帧尚未接收完成（或同步阶段丢弃了噪声字节）
  * @retval 1       成功解析出一条完整且 CRC 校验通过的消息，out 已填充
- * @retval < 0     解析错误（不同错误对应不同错误码），解码器已复位到
- *                 等待 SOF 状态，可继续处理后续字节
+ * @retval < 0     解析错误（不同错误对应不同错误码）
  *
- * 说明:
- *   - 同步阶段（WAIT_SOF1/WAIT_SOF2）收到的不匹配字节被丢弃，不视为错误；
- *   - 连续收到多个 0xA5 后再收到 0x5A，按最新的 0xA5 作为帧起始；
- *   - 载荷内容按原始字节保存，不进行帧头扫描，因此载荷中可出现任意数据
- *     （包括 0xA5 0x5A）；
- *   - 零长度载荷帧（LEN=0）会跳过 PAYLOAD 阶段直接接收 CRC16；
- *   - 只在帧完整且 CRC 通过后才写入 out；错误时不修改 out。
+ * 重同步说明:
+ *   - 发生版本、长度或 CRC 错误时返回对应负错误码，同时从已接收字节中
+ *     的下一个候选 0xA5 起保留数据，后续继续送入字节即可恢复解析；
+ *   - 同步阶段的噪声（非 0xA5 字节、SOF 第二字节不匹配）静默丢弃，返回 0；
+ *   - 连续收到多个 0xA5 后再收到 0x5A，按最新的 SOF 处理；
+ *   - 载荷按原始字节保存，不进行帧头扫描，载荷中可出现任意数据；
+ *   - 零长度载荷帧（LEN=0）跳过 PAYLOAD 直接接收 CRC16；
+ *   - 只在帧完整且 CRC 通过后才写入 out；错误或未完成时不修改 out；
+ *   - 重新解析使用有界循环，不使用递归。
  */
 int frame_decode_byte(frame_decoder_t *decoder, uint8_t byte, frame_t *out);
 

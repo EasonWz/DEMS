@@ -72,5 +72,5 @@ gcc -std=c11 -Wall -Wextra -O2 \
     -Icommon \
     common/frame.c \
     common/frame_decoder.c \
-    tests/frame_decode_test.c \
-    -o decode_test
+    tests/frame_resync_test.c \
+    -o resync_test
